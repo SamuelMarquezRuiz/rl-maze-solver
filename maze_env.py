@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from enum import IntEnum
+import math
 from typing import Any, Final
 
 import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 
-from maze import Maze, Position
+from maze import CellType, Maze, Position
 
 
 class Action(IntEnum):
@@ -31,6 +32,8 @@ _ACTION_DELTAS: Final[dict[Action, Position]] = {
 REWARD_GOAL: Final[float] = 100.0
 REWARD_COLLISION: Final[float] = -5.0
 REWARD_STEP: Final[float] = -0.1
+LOCAL_VIEW_SIZE: Final[int] = 3
+OBSERVATION_DIM: Final[int] = LOCAL_VIEW_SIZE * LOCAL_VIEW_SIZE + 2
 
 
 class MazeEnv(gym.Env[np.ndarray, int]):
@@ -43,8 +46,12 @@ class MazeEnv(gym.Env[np.ndarray, int]):
         - ``3``: Derecha
 
     Espacio de observación:
-        Vector NumPy ``[fila, columna]`` (``MultiDiscrete([height, width])``)
-        con las coordenadas actuales del agente.
+        Vector NumPy ``float32`` egocéntrico de 11 elementos (``Box``) que concatena:
+        - Índices ``0..8``: ventana local ``3x3`` aplanada alrededor del agente
+          en orden fila-mayor (valores de ``CellType`` en ``[0, 3]``, rellenando
+          con paredes ``1`` si excede los límites del laberinto).
+        - Índices ``9..10``: vector unitario ``(dx, dy)`` hacia la salida
+          normalizado por su norma euclidiana (``(0.0, 0.0)`` sobre la salida).
 
     Sistema de recompensas:
         - ``+100.0`` al alcanzar la salida (``terminated=True``).
@@ -91,10 +98,27 @@ class MazeEnv(gym.Env[np.ndarray, int]):
         self._maze: Maze = maze
         self._max_steps: int = resolved_max_steps
         self.render_mode: str | None = render_mode
+        self._padded_grid: np.ndarray = np.pad(
+            maze.grid,
+            pad_width=1,
+            mode="constant",
+            constant_values=int(CellType.WALL),
+        )
 
         self.action_space: spaces.Discrete = spaces.Discrete(len(Action))
-        self.observation_space: spaces.MultiDiscrete = spaces.MultiDiscrete(
-            [maze.height, maze.width]
+        view_cells = LOCAL_VIEW_SIZE * LOCAL_VIEW_SIZE
+        low = np.array(
+            [float(CellType.PATH)] * view_cells + [-1.0, -1.0],
+            dtype=np.float32,
+        )
+        high = np.array(
+            [float(CellType.EXIT)] * view_cells + [1.0, 1.0],
+            dtype=np.float32,
+        )
+        self.observation_space: spaces.Box = spaces.Box(
+            low=low,
+            high=high,
+            dtype=np.float32,
         )
 
         self._agent_pos: Position = maze.start
@@ -174,9 +198,31 @@ class MazeEnv(gym.Env[np.ndarray, int]):
             self._get_info(collided=collided),
         )
 
+    def _get_local_view(self) -> np.ndarray:
+        """Extrae la vecindad ``3x3`` aplanada alrededor del agente con relleno de paredes."""
+        row, col = self._agent_pos
+        local_patch = self._padded_grid[
+            row : row + LOCAL_VIEW_SIZE,
+            col : col + LOCAL_VIEW_SIZE,
+        ]
+        return local_patch.reshape(-1).astype(np.float32)
+
+    def _get_direction_to_exit(self) -> np.ndarray:
+        """Calcula el vector unitario ``(dx, dy)`` hacia la salida."""
+        agent_row, agent_col = self._agent_pos
+        exit_row, exit_col = self._maze.exit
+        raw_dx = float(exit_col - agent_col)
+        raw_dy = float(exit_row - agent_row)
+        norm = math.hypot(raw_dx, raw_dy)
+        if norm == 0.0:
+            return np.array([0.0, 0.0], dtype=np.float32)
+        return np.array([raw_dx / norm, raw_dy / norm], dtype=np.float32)
+
     def _get_obs(self) -> np.ndarray:
-        """Construye el vector de observación ``[fila, columna]``."""
-        return np.array(self._agent_pos, dtype=np.int64)
+        """Construye el vector egocéntrico ``[vista_3x3_aplanada, dx, dy]``."""
+        return np.concatenate(
+            (self._get_local_view(), self._get_direction_to_exit())
+        ).astype(np.float32, copy=False)
 
     def _get_info(self, *, collided: bool = False) -> dict[str, Any]:
         """Construye el diccionario auxiliar de información del estado."""
@@ -184,6 +230,7 @@ class MazeEnv(gym.Env[np.ndarray, int]):
         agent_row, agent_col = self._agent_pos
         distance_to_exit = abs(agent_row - exit_row) + abs(agent_col - exit_col)
         return {
+            "agent_pos": self._agent_pos,
             "steps": self._steps,
             "max_steps": self._max_steps,
             "distance_to_exit": int(distance_to_exit),
@@ -209,7 +256,7 @@ if __name__ == "__main__":
     demo_maze = Maze.generate_random(height=9, width=11, seed=42)
     env = MazeEnv(maze=demo_maze, max_steps=50, render_mode="human")
     obs, info = env.reset(seed=42)
-    print(f"Observación inicial: {obs.tolist()}, info={info}")
+    print(f"Observación inicial: {np.round(obs, 3).tolist()}, info={info}")
     env.render()
 
     for step_idx in range(5):
@@ -217,7 +264,7 @@ if __name__ == "__main__":
         obs, reward, terminated, truncated, info = env.step(action)
         print(
             f"\nPaso {step_idx + 1} | acción={Action(action).name} ({action}) | "
-            f"obs={obs.tolist()} | reward={reward} | "
+            f"obs={np.round(obs, 3).tolist()} | reward={reward} | "
             f"terminated={terminated} | truncated={truncated}"
         )
         env.render()
