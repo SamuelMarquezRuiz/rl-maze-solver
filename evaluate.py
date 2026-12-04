@@ -27,6 +27,9 @@ class EvaluationConfig:
     seed: int = 42
     q_table_path: Path = Path("q_table.npy")
     delay: float = 0.0
+    render_mode: str = "human"
+    fps: int = 15
+    cell_size: int = 48
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,20 @@ def bfs_shortest_path_length(maze: Maze) -> int | None:
     return None
 
 
+def _render_step_output(env: MazeEnv, *, delay: float) -> bool:
+    """Renderiza el paso actual según ``env.render_mode``; devuelve ``False`` si se cierra."""
+    if env.render_mode == "human":
+        env.render()
+        return not env.should_quit
+    if env.render_mode == "ansi":
+        rendered = env.render()
+        if rendered is not None:
+            print(rendered)
+        if delay > 0:
+            time.sleep(delay)
+    return True
+
+
 def run_evaluation_episode(
     env: MazeEnv,
     agent: QLearningAgent,
@@ -67,7 +84,8 @@ def run_evaluation_episode(
     delay: float = 0.0,
 ) -> EpisodeResult:
     """Ejecuta un episodio con el agente y muestra su recorrido paso a paso."""
-    state, _ = env.reset()
+    _, info = env.reset()
+    agent_state: Position = info.get("agent_pos", env.agent_pos)
     total_reward = 0.0
     steps = 0
     terminated = False
@@ -78,14 +96,22 @@ def run_evaluation_episode(
         print(f"\n{'=' * 60}")
         print(f"Episodio de prueba {episode_num} (epsilon={agent.epsilon:.2f})")
         print(f"Paso  0 | inicio | pos={env.agent_pos}")
-        env.render()
-        if delay > 0:
-            time.sleep(delay)
+        if not _render_step_output(env, delay=delay):
+            return EpisodeResult(
+                episode=episode_num,
+                solved=False,
+                steps=steps,
+                total_reward=total_reward,
+                trajectory=trajectory,
+            )
 
     while not (terminated or truncated):
-        action = agent.choose_action(state)
-        next_state, reward, terminated, truncated, _ = env.step(action)
-        state = next_state
+        if render_steps and env.should_quit:
+            break
+
+        action = agent.choose_action(agent_state)
+        _, reward, terminated, truncated, info = env.step(action)
+        agent_state = info.get("agent_pos", env.agent_pos)
         total_reward += reward
         steps += 1
         trajectory.append(env.agent_pos)
@@ -95,12 +121,16 @@ def run_evaluation_episode(
                 f"Paso {steps:2d} | acción={Action(action).name:<5s} ({action}) | "
                 f"pos={env.agent_pos} | reward={reward:+6.1f}"
             )
-            env.render()
-            if delay > 0:
-                time.sleep(delay)
+            if not _render_step_output(env, delay=delay):
+                break
 
     if render_steps:
-        status = "Salida alcanzada" if terminated else "Truncado por límite de pasos"
+        if env.should_quit:
+            status = "Interrumpido al cerrar ventana"
+        elif terminated:
+            status = "Salida alcanzada"
+        else:
+            status = "Truncado por límite de pasos"
         print(
             f"Resultado episodio {episode_num}: {status} en {steps} pasos "
             f"(recompensa total={total_reward:.2f})"
@@ -138,6 +168,8 @@ def evaluate_agent(
             delay=delay,
         )
         results.append(result)
+        if render_steps and env.should_quit:
+            break
     return results
 
 
@@ -211,6 +243,13 @@ def parse_args() -> EvaluationConfig:
     parser.add_argument("--seed", type=int, default=defaults.seed)
     parser.add_argument("--q-table-path", type=Path, default=defaults.q_table_path)
     parser.add_argument("--delay", type=float, default=defaults.delay)
+    parser.add_argument(
+        "--render-mode",
+        choices=["human", "ansi", "none"],
+        default=defaults.render_mode,
+    )
+    parser.add_argument("--fps", type=int, default=defaults.fps)
+    parser.add_argument("--cell-size", type=int, default=defaults.cell_size)
 
     args = parser.parse_args()
     return EvaluationConfig(
@@ -221,6 +260,9 @@ def parse_args() -> EvaluationConfig:
         seed=args.seed,
         q_table_path=args.q_table_path,
         delay=args.delay,
+        render_mode=args.render_mode,
+        fps=args.fps,
+        cell_size=args.cell_size,
     )
 
 
@@ -233,7 +275,16 @@ def main() -> None:
         width=config.maze_width,
         seed=config.seed,
     )
-    env = MazeEnv(maze=maze, max_steps=config.max_steps, render_mode="human")
+    resolved_render_mode = (
+        None if config.render_mode == "none" else config.render_mode
+    )
+    env = MazeEnv(
+        maze=maze,
+        max_steps=config.max_steps,
+        render_mode=resolved_render_mode,
+        render_fps=config.fps,
+        cell_size=config.cell_size,
+    )
     env.reset(seed=config.seed)
 
     agent = QLearningAgent(
@@ -246,14 +297,19 @@ def main() -> None:
     agent.load(config.q_table_path)
 
     bfs_optimal = bfs_shortest_path_length(maze)
-    results = evaluate_agent(
-        env,
-        agent,
-        episodes=config.episodes,
-        render_steps=True,
-        delay=config.delay,
-    )
-    print_comparison_summary(results, bfs_optimal)
+    try:
+        results = evaluate_agent(
+            env,
+            agent,
+            episodes=config.episodes,
+            render_steps=True,
+            delay=config.delay,
+        )
+    finally:
+        env.close()
+
+    if results:
+        print_comparison_summary(results, bfs_optimal)
 
 
 if __name__ == "__main__":

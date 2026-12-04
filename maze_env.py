@@ -11,6 +11,7 @@ from gymnasium import spaces
 import numpy as np
 
 from maze import CellType, Maze, Position
+from renderer import MazePygameRenderer
 
 
 class Action(IntEnum):
@@ -61,7 +62,7 @@ class MazeEnv(gym.Env[np.ndarray, int]):
 
     metadata: dict[str, Any] = {
         "render_modes": ["human", "ansi"],
-        "render_fps": 4,
+        "render_fps": 15,
     }
 
     def __init__(
@@ -69,6 +70,8 @@ class MazeEnv(gym.Env[np.ndarray, int]):
         maze: Maze,
         max_steps: int | None = None,
         render_mode: str | None = None,
+        render_fps: int | None = None,
+        cell_size: int = 48,
     ) -> None:
         """Inicializa el entorno Gymnasium sobre una instancia de ``Maze``."""
         if not isinstance(maze, Maze):
@@ -94,10 +97,31 @@ class MazeEnv(gym.Env[np.ndarray, int]):
                 )
             resolved_max_steps = max_steps
 
+        if render_fps is None:
+            resolved_render_fps = int(self.metadata["render_fps"])
+        else:
+            if (
+                not isinstance(render_fps, int)
+                or isinstance(render_fps, bool)
+                or render_fps < 1
+            ):
+                raise ValueError(
+                    f"render_fps debe ser un entero >= 1; se recibió {render_fps!r}."
+                )
+            resolved_render_fps = render_fps
+
+        if not isinstance(cell_size, int) or isinstance(cell_size, bool) or cell_size < 8:
+            raise ValueError(
+                f"cell_size debe ser un entero >= 8; se recibió {cell_size!r}."
+            )
+
         super().__init__()
         self._maze: Maze = maze
         self._max_steps: int = resolved_max_steps
         self.render_mode: str | None = render_mode
+        self._render_fps: int = resolved_render_fps
+        self._cell_size: int = cell_size
+        self._renderer: MazePygameRenderer | None = None
         self._padded_grid: np.ndarray = np.pad(
             maze.grid,
             pad_width=1,
@@ -143,6 +167,11 @@ class MazeEnv(gym.Env[np.ndarray, int]):
     def max_steps(self) -> int:
         """Límite máximo de pasos por episodio antes de truncar."""
         return self._max_steps
+
+    @property
+    def should_quit(self) -> bool:
+        """Indica si el usuario cerró la ventana de Pygame en modo ``human``."""
+        return self._renderer.should_quit if self._renderer is not None else False
 
     def reset(
         self,
@@ -243,21 +272,29 @@ class MazeEnv(gym.Env[np.ndarray, int]):
         if self.render_mode == "ansi":
             return self._maze.to_ascii(agent_pos=self._agent_pos)
         if self.render_mode == "human":
-            self._maze.render(agent_pos=self._agent_pos)
+            if self._renderer is None:
+                self._renderer = MazePygameRenderer(
+                    self._maze,
+                    cell_size=self._cell_size,
+                    fps=self._render_fps,
+                )
+            self._renderer.render(self._agent_pos)
             return None
         return None
 
     def close(self) -> None:
         """Libera recursos asociados al entorno."""
-        pass
+        if self._renderer is not None:
+            self._renderer.close()
+            self._renderer = None
 
 
 if __name__ == "__main__":
     demo_maze = Maze.generate_random(height=9, width=11, seed=42)
-    env = MazeEnv(maze=demo_maze, max_steps=50, render_mode="human")
+    env = MazeEnv(maze=demo_maze, max_steps=50, render_mode="ansi")
     obs, info = env.reset(seed=42)
     print(f"Observación inicial: {np.round(obs, 3).tolist()}, info={info}")
-    env.render()
+    print(env.render())
 
     for step_idx in range(5):
         action = int(env.action_space.sample())
@@ -267,6 +304,7 @@ if __name__ == "__main__":
             f"obs={np.round(obs, 3).tolist()} | reward={reward} | "
             f"terminated={terminated} | truncated={truncated}"
         )
-        env.render()
+        print(env.render())
         if terminated or truncated:
             break
+    env.close()
